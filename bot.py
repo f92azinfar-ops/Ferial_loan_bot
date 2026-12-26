@@ -481,7 +481,9 @@ async def run_bot():
         await app.updater.start_polling(drop_pending_updates=True)
         print("ربات در حال اجراست...", flush=True)
         try:
-            await app.updater.idle()
+            await asyncio.Event().wait()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
         finally:
             await app.updater.stop()
             await app.stop()
