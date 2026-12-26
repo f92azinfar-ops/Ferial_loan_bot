@@ -8,6 +8,7 @@
 اجرا:  TOKEN=توکن_از_بات_فادر python bot.py
 """
 
+import asyncio
 import os
 import re
 import sqlite3
@@ -436,7 +437,7 @@ def start_health_server():
     print(f"health server on port {port}")
 
 
-def main():
+async def run_bot():
     token = os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
     if not token:
         raise SystemExit("توکن رو تنظیم کن:  TOKEN=... python bot.py")
@@ -452,7 +453,6 @@ def main():
         .build()
     )
 
-    # هر روز ساعت ۹ صبح به وقت تهران چک کن
     app.job_queue.run_daily(daily_reminders, time=time(9, 0, tzinfo=TEHRAN), name="daily_reminders")
 
     conv = ConversationHandler(
@@ -476,8 +476,19 @@ def main():
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(button_handler))
 
-    print("ربات در حال اجراست...")
-    app.run_polling(drop_pending_updates=True)
+    async with app:
+        await app.start()
+        await app.updater.start_polling(drop_pending_updates=True)
+        print("ربات در حال اجراست...", flush=True)
+        try:
+            await app.updater.idle()
+        finally:
+            await app.updater.stop()
+            await app.stop()
+
+
+def main():
+    asyncio.run(run_bot())
 
 
 if __name__ == "__main__":
