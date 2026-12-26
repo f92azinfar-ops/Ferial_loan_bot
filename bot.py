@@ -55,18 +55,23 @@ def init_db():
                 repeat_type TEXT NOT NULL DEFAULT 'monthly',
                 remind_days INTEGER NOT NULL DEFAULT 1,
                 is_active INTEGER NOT NULL DEFAULT 1,
+                last_payment TEXT,
                 created_at TEXT NOT NULL
             )
             """
         )
+        # مهاجرت دیتابیس‌های قدیمی (مثل دیتابیس فعلی روی Render)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(installments)")]
+        if "last_payment" not in cols:
+            conn.execute("ALTER TABLE installments ADD COLUMN last_payment TEXT")
         conn.commit()
 
 
-def add_installment(user_id, title, amount, due, repeat_type, remind_days):
+def add_installment(user_id, title, amount, due, repeat_type, remind_days, last_payment=None):
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO installments (user_id,title,amount,next_due,repeat_type,remind_days,created_at) VALUES (?,?,?,?,?,?,?)",
-            (user_id, title, amount, due.isoformat(), repeat_type, remind_days,
+            "INSERT INTO installments (user_id,title,amount,next_due,repeat_type,remind_days,last_payment,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (user_id, title, amount, due.isoformat(), repeat_type, remind_days, last_payment,
              datetime.now(TEHRAN).isoformat()),
         )
         conn.commit()
@@ -96,16 +101,48 @@ def delete_installment(inst_id, user_id):
 
 
 # وام‌های پیش‌فرض فریال — اگر دیتابیس خالی بود خودکار ثبت می‌شوند
+# (نام وام، روز سررسید ماهانه شمسی، مبلغ تومان، آخرین پرداخت)
 DEFAULT_LOANS = [
-    ("وام سپه", 21, 4_975_000),
-    ("وام صادرات", 16, 17_400_000),
-    ("وام ایران زمین", 7, 27_100_000),
-    ("وام ملل", 14, 15_400_000),
-    ("قسط دانشگاه", 16, 1_370_000),
-    ("وام کارآفرین", 13, 4_970_000),
-    ("وام بلو", 13, 7_900_000),
-    ("وام رسالت", 6, 13_000_000),
+    ("وام سپه", 21, 4_975_000, "شهریور ۱۴۰۵"),
+    ("وام صادرات", 16, 17_400_000, "آبان ۱۴۰۵"),
+    ("وام ایران زمین", 7, 27_100_000, "شهریور ۱۴۰۵"),
+    ("وام ملل", 14, 15_400_000, "شهریور ۱۴۰۵"),
+    ("قسط دانشگاه", 16, 1_370_000, "مرداد ۱۴۰۵"),
+    ("وام کارآفرین", 13, 4_970_000, "آذر ۱۴۰۵"),
+    ("وام بلو", 13, 7_900_000, "آذر ۱۴۰۵"),
+    ("وام رسالت", 6, 13_000_000, "پرداختی نداشته (شروع از آبان ۱۴۰۵)"),
 ]
+
+SHAMSI_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                 "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+
+
+def shamsi_month_label(greg_d: date) -> str:
+    jd = jdatetime.date.fromgregorian(day=greg_d.day, month=greg_d.month, year=greg_d.year)
+    fa_year = str(jd.year).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+    return f"{SHAMSI_MONTHS[jd.month - 1]} {fa_year}"
+
+
+def last_payment_text(row) -> str:
+    try:
+        v = row["last_payment"]
+    except Exception:
+        v = None
+    return v if v else "پرداختی ثبت نشده"
+
+
+def backfill_last_payments():
+    """برای رکوردهای قدیمی که ستون last_payment ندارند، از روی اسم وام پر می‌کند."""
+    mapping = {title: last for title, _day, _amt, last in DEFAULT_LOANS}
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, title, last_payment FROM installments WHERE last_payment IS NULL OR last_payment=''"
+        ).fetchall()
+        for r in rows:
+            if r["title"] in mapping:
+                conn.execute("UPDATE installments SET last_payment=? WHERE id=?",
+                             (mapping[r["title"]], r["id"]))
+        conn.commit()
 
 
 def _next_shamsi_due_greg(day):
@@ -128,8 +165,8 @@ def seed_default_loans_if_empty():
         n = conn.execute("SELECT COUNT(*) FROM installments").fetchone()[0]
     if n:
         return
-    for title, day, amount in DEFAULT_LOANS:
-        add_installment(0, title, amount, _next_shamsi_due_greg(day), "monthly", 1)
+    for title, day, amount, last in DEFAULT_LOANS:
+        add_installment(0, title, amount, _next_shamsi_due_greg(day), "monthly", 1, last_payment=last)
     print("وام‌های پیش‌فرض ثبت شدند.")
 
 
@@ -167,14 +204,18 @@ def mark_paid(inst_id, user_id):
     row = get_one(inst_id, user_id)
     if row is None:
         return None
+    due = date.fromisoformat(row["next_due"])
+    paid_label = shamsi_month_label(due)
     if row["repeat_type"] == "monthly":
-        nxt = add_one_shamsi_month(date.fromisoformat(row["next_due"]))
+        nxt = add_one_shamsi_month(due)
         with connect() as conn:
-            conn.execute("UPDATE installments SET next_due=? WHERE id=?", (nxt.isoformat(), inst_id))
+            conn.execute("UPDATE installments SET next_due=?, last_payment=? WHERE id=?",
+                         (nxt.isoformat(), paid_label, inst_id))
             conn.commit()
         return nxt
     with connect() as conn:
-        conn.execute("UPDATE installments SET is_active=0 WHERE id=?", (inst_id,))
+        conn.execute("UPDATE installments SET is_active=0, last_payment=? WHERE id=?",
+                     (paid_label, inst_id))
         conn.commit()
     return None
 
@@ -371,6 +412,7 @@ async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         when = "امروز!" if days == 0 else f"{days} روز دیگه" if days > 0 else f"{-days} روز گذشته"
         await target.reply_text(
             f"📌 {r['title']}\n💰 {fmt_amount(r['amount'])} تومان\n"
+            f"💳 آخرین پرداخت: {last_payment_text(r)}\n"
             f"📅 سررسید بعدی: {to_shamsi(r['next_due'])} ({when})\n🔁 {kind}",
             reply_markup=installment_keyboard(r),
         )
@@ -385,7 +427,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await list_cmd(update, context)
     if action == "paid":
         nxt = mark_paid(int(val), uid)
-        text = "✅ ثبت شد. سررسید بعدی: " + to_shamsi(nxt.isoformat()) if nxt else "✅ پرداخت ثبت شد و قسط بسته شد."
+        updated = get_one(int(val), uid)
+        last_txt = f"\n💳 آخرین پرداخت: {last_payment_text(updated)}" if updated else ""
+        text = ("✅ ثبت شد. سررسید بعدی: " + to_shamsi(nxt.isoformat()) if nxt else "✅ پرداخت ثبت شد و قسط بسته شد.") + last_txt
         await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(MAIN_MENU))
     elif action == "del":
         row = get_one(int(val), uid)
@@ -403,6 +447,7 @@ async def daily_reminders(context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(
                 chat_id=row["user_id"],
                 text=f"⏰ یادآوری قسط\n\n📌 {row['title']}\n💰 مبلغ: {fmt_amount(row['amount'])} تومان\n"
+                     f"💳 آخرین پرداخت: {last_payment_text(row)}\n"
                      f"📅 سررسید: {to_shamsi(row['next_due'])} — {when}",
                 reply_markup=installment_keyboard(row),
             )
@@ -443,6 +488,7 @@ async def run_bot():
         raise SystemExit("توکن رو تنظیم کن:  TOKEN=... python bot.py")
     init_db()
     seed_default_loans_if_empty()
+    backfill_last_payments()
     start_health_server()
 
     app = (
