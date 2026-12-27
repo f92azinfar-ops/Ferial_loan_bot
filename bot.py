@@ -199,13 +199,107 @@ def claim_seeded(user_id):
         return cur.rowcount
 
 
+
+MONTH_TO_NUM = {name: i + 1 for i, name in enumerate(
+    ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+     "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"])}
+
+
+def _fa_digits(text: str) -> str:
+    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+    return text.translate(table)
+
+
+def parse_last_payment_label(text):
+    """از روی «شهریور ۱۴۰۵» ماه و سال شمسی را برمی‌گرداند (یا None)."""
+    if not text:
+        return None
+    t = _fa_digits(str(text))
+    month = None
+    for name, num in MONTH_TO_NUM.items():
+        if name in t:
+            month = num
+            break
+    if month is None:
+        return None
+    import re as _re
+    m = _re.search(r"(1[3-4]\d{2})", t)
+    year = int(m.group(1)) if m else 1405
+    return year, month
+
+
+def next_month_label(year, month):
+    ny, nm = (year + 1, 1) if month == 12 else (year, month + 1)
+    fa_year = str(ny).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+    return f"{SHAMSI_MONTHS[nm - 1]} {fa_year}", ny, nm
+
+
+def shamsi_to_greg(year, month, day) -> date:
+    first = jdatetime.date(year, month, 1)
+    nxt = jdatetime.date(year + 1, 1, 1) if month == 12 else jdatetime.date(year, month + 1, 1)
+    month_len = (nxt - first).days
+    return jdatetime.date(year, month, min(day, month_len)).togregorian()
+
+
+def advance_last_payment(row, due_greg: date) -> str:
+    """آخرین پرداخت = یک ماه بعد از آخرین پرداختِ قبلی (نه ماهِ سررسید جلوتر).
+
+    مثال: قبلی «شهریور ۱۴۰۵» -> پرداخت بعدی «مهر ۱۴۰۵»، حتی اگر سررسید
+    فعلی در دیتابیس دی باشد. برای وام بدون پرداخت قبلی، ماهِ سررسید ملاک است.
+    """
+    prev = None
+    try:
+        prev = row["last_payment"]
+    except Exception:
+        prev = None
+    parsed = parse_last_payment_label(prev)
+    if parsed and "پرداختی نداشته" not in str(prev):
+        label, _y, _m = next_month_label(*parsed)
+        return label
+    return shamsi_month_label(due_greg)
+
+
+def correct_default_loans_once():
+    """اصلاح یک‌باره (نسخه ۵): سررسید بعدی = ماه بعد از آخرین پرداخت.
+
+    مبلغ‌های ثبت‌شده مبلغ یک قسط‌اند و عقب‌افتادگی‌ها پرداخت‌شده فرض نمی‌شوند.
+    این تابع فقط یک بار اجرا می‌شود (با فلگ در جدول meta) تا پرداخت‌های بعدی پاک نشوند.
+    """
+    with connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        done = conn.execute("SELECT value FROM meta WHERE key='v5_month_logic'").fetchone()
+        if done:
+            return
+        seed = {title: (day, last) for title, day, _amt, last in DEFAULT_LOANS}
+        rows = conn.execute(
+            "SELECT id, title FROM installments WHERE is_active=1").fetchall()
+        for r in rows:
+            if r["title"] not in seed:
+                continue
+            day, last = seed[r["title"]]
+            parsed = parse_last_payment_label(last)
+            if not parsed:
+                continue
+            if "پرداختی نداشته" in last:
+                ty, tm = parsed  # رسالت: اولین سررسید همان ماه شروع (آبان) است
+            else:
+                _lbl, ty, tm = next_month_label(*parsed)
+            due = shamsi_to_greg(ty, tm, day)
+            conn.execute(
+                "UPDATE installments SET last_payment=?, next_due=? WHERE id=?",
+                (last, due.isoformat(), r["id"]))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('v5_month_logic','1')")
+        conn.commit()
+    print("اصلاح سررسید وام‌ها بر اساس آخرین پرداخت انجام شد.")
+
+
 def mark_paid(inst_id, user_id):
     """پرداخت این قسط: ماهیانه‌ها سررسید بعدی، یک‌بارمصرف‌ها غیرفعال می‌شوند."""
     row = get_one(inst_id, user_id)
     if row is None:
         return None
     due = date.fromisoformat(row["next_due"])
-    paid_label = shamsi_month_label(due)
+    paid_label = advance_last_payment(row, due)
     if row["repeat_type"] == "monthly":
         nxt = add_one_shamsi_month(due)
         with connect() as conn:
@@ -228,7 +322,7 @@ def due_reminders():
         rows = conn.execute("SELECT * FROM installments WHERE is_active=1").fetchall()
     for r in rows:
         due = date.fromisoformat(r["next_due"])
-        if due == today + timedelta(days=r["remind_days"]) or due == today:
+        if due == today + timedelta(days=r["remind_days"]) or due <= today:
             out.append((r, due, (due - today).days))
     return out
 
@@ -442,7 +536,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def daily_reminders(context: ContextTypes.DEFAULT_TYPE):
     for row, due, days_left in due_reminders():
-        when = "امروز سررسیده!" if days_left == 0 else f"{days_left} روز تا سررسید مونده"
+        if days_left == 0:
+            when = "امروز سررسیده!"
+        elif days_left < 0:
+            when = f"{-days_left} روز گذشته (عقب‌افتاده)"
+        else:
+            when = f"{days_left} روز تا سررسید مونده"
         try:
             await context.bot.send_message(
                 chat_id=row["user_id"],
@@ -489,6 +588,7 @@ async def run_bot():
     init_db()
     seed_default_loans_if_empty()
     backfill_last_payments()
+    correct_default_loans_once()
     start_health_server()
 
     app = (
